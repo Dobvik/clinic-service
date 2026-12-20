@@ -58,13 +58,11 @@ jobs:
 
   design:
     name: Документ проектирования
-    # Проверка адресована студентам: работает для их pull request из форков
-    # и не запускается для ведущих репозитория и push в master.
-    if: >-
-      github.event_name == 'pull_request' &&
-      (github.event.pull_request.head.repo.fork == true ||
-       !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'),
-                 github.event.pull_request.author_association))
+    # Проверка адресована студентам: их pull request приходят из форков. Для ведущих
+    # репозитория (их ветки лежат в нём) и для push в master она не запускается.
+    # Поле author_association не подходит: при закрытом членстве в организации
+    # оно равно CONTRIBUTOR, а не MEMBER.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
