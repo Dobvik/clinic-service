@@ -12,6 +12,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  DESIGN_DOC: docs/design/departments.md
+
 jobs:
   checks:
     name: Проверки
@@ -52,3 +55,24 @@ jobs:
           path: test-results/
           retention-days: 7
           if-no-files-found: ignore
+
+  design:
+    name: Документ проектирования
+    # Проверка адресована студентам: их pull request приходят из форков. Для ведущих
+    # репозитория (их ветки лежат в нём) и для push в master она не запускается.
+    # Поле author_association не подходит: при закрытом членстве в организации
+    # оно равно CONTRIBUTOR, а не MEMBER.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Получить код
+        uses: actions/checkout@v7
+
+      - name: Подготовить Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Проверить структуру документа
+        run: python .github/scripts/design_check.py "$DESIGN_DOC"
