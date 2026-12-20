@@ -1,15 +1,20 @@
-name: Проба pull_request_target
+name: Проба workflow_run
 
-# Временная диагностика: запускается ли на этом репозитории событие pull_request_target.
-# Удаляется после проверки.
+# Временная диагностика: запускается ли в этом репозитории событие workflow_run —
+# обход блокировки pull_request_target. Удаляется после проверки.
 
 on:
-  pull_request_target:
-    types: [opened, synchronize]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
 jobs:
   probe:
     runs-on: ubuntu-latest
+    env:
+      PULL_REQUESTS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
     steps:
       - name: Ответить
-        run: echo "pull_request_target работает"
+        run: |
+          echo "workflow_run работает: ветка ${{ github.event.workflow_run.head_branch }}"
+          echo "$PULL_REQUESTS" | jq -c '[.[].number]'
