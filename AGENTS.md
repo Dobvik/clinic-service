@@ -9,8 +9,10 @@ Jinja2 и HTML/CSS. Интерфейс и документация — на ру
   Python; проверки на pull request запускает CI в GitHub Actions.
 - Не реализуй дополнительные функции без соответствующего запроса.
 - Документ проектирования новой функции лежит в `docs/design/` и начинается с копии
-  `docs/design/template.md`. Структуру разделов и таблиц не меняй: их читает
-  `python .github/scripts/design_check.py docs/design/<функция>.md`.
+  `docs/design/template.md`; контракт новых операций — OpenAPI 3.1 по образцу
+  `docs/design/template.openapi.yaml`. Структуру документа и контракт проверяет
+  `python .github/scripts/design_check.py docs/design/<функция>.md docs/design/<функция>.openapi.yaml`.
+  Не меняй структуру разделов и таблицы: их читает автоматическая проверка.
 - Общая валидация находится в `app/models.py`, SQL и атомарные изменения — в
   `app/repository.py`. HTML и API должны использовать одни и те же правила.
 - Параметризуй значения в SQL. Не отключай экранирование пользовательского текста в Jinja2.

@@ -51,5 +51,5 @@ Workflow `.github/workflows/ci.yml` запускает на каждый pull re
 трассировки сохраняются в артефактах проверки и скачиваются со страницы запуска.
 
 Отдельная проверка «Документ проектирования» в том же workflow адресована pull request
-из форков: она запускает `python .github/scripts/design_check.py` и объясняет, что
-дополнить в документе из `docs/design/`.
+из форков: она запускает `python .github/scripts/design_check.py` по документу и контракту
+OpenAPI из `docs/design/` и объясняет, что дополнить.
