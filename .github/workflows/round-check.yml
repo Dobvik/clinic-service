@@ -123,11 +123,12 @@ jobs:
               role=auto
               number=$(jq -r '.[0].number // empty' <<< "${PR_LIST:-[]}")
               sha="$PR_SHA"
-              # Для pull request из форка список в событии пуст — ищем по коммиту.
+              # Для pull request из форка список в событии пуст — ищем открытый PR с такой головой.
               if [ -z "$number" ] && [ -n "$sha" ]; then
-                by_commit=$(gh api "repos/$GH_REPO/commits/$sha/pulls" 2>/dev/null || echo '[]')
+                open_pulls=$(gh pr list --repo "$GH_REPO" --state open --limit 100 \
+                  --json number,headRefOid 2>/dev/null || echo '[]')
                 number=$(jq -r --arg sha "$sha" \
-                  '[.[] | select(.state == "open" and .head.sha == $sha)][0].number // empty' <<< "$by_commit")
+                  '[.[] | select(.headRefOid == $sha)][0].number // empty' <<< "$open_pulls")
               fi
               ;;
             issue_comment)
