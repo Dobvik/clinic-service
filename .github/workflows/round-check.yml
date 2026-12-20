@@ -27,7 +27,7 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: round-check-${{ github.event.workflow_run.pull_requests[0].number || github.event.number || 'all' }}
+  group: round-check-${{ github.event.workflow_run.id || github.event.number || 'all' }}
   cancel-in-progress: false
 
 env:
@@ -55,7 +55,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           ONLY: ${{ inputs.pull_request }}
-          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          # Индексов в выражениях нет: список PR события приходят JSON-ом, номер выбирает jq.
+          PR_LIST: ${{ toJSON(github.event.workflow_run.pull_requests) }}
           PR_SHA: ${{ github.event.workflow_run.head_sha }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           ISSUE_IS_PR: ${{ github.event.issue.pull_request != null }}
@@ -120,7 +121,7 @@ jobs:
               # в master, а не для pull request.
               mode=auto
               role=auto
-              number="$PR_NUMBER"
+              number=$(jq -r '.[0].number // empty' <<< "${PR_LIST:-[]}")
               sha="$PR_SHA"
               ;;
             issue_comment)
@@ -187,6 +188,10 @@ jobs:
               found=$(jq -c --argjson number "$number" --arg sha "$sha" \
                 '{pull_requests: [{number: $number, sha: $sha}]}' <<< "{}")
             fi
+            # След решения в журнале: иначе «пропущено» нельзя объяснить.
+            decision="пропустить"
+            if [ "$proceed" = 1 ]; then decision="проверить"; fi
+            echo "режим=$mode PR=#$number состояние=$state документ=${blob:-нет} проверен=${reviewed:-нет} автопроверок=${auto:-0} самопроверок=${self:-0} → $decision"
           fi
           finish
 
