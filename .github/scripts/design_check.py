@@ -1,15 +1,15 @@
-"""Проверка структуры документа проектирования и сбор фактов для бота.
+"""Проверка документа проектирования и контракта API, сбор фактов для бота.
 
-Читает только структуру: четыре раздела, таблицу операций API и таблицу сценариев.
-Смысл документа оценивают преподаватель и бот. Зависимостей нет: скрипт работает
-и в workflow, и у студента локально.
+Документ — Markdown: разделы и таблица сценариев. Контракт — спецификация OpenAPI
+новых операций: её проверяет стандартный валидатор, а поверх — правила курса.
+Смысл оценивают преподаватель и бот.
 
-    python .github/scripts/design_check.py docs/design/departments.md
-    python .github/scripts/design_check.py docs/design/departments.md --facts
+    python .github/scripts/design_check.py docs/design/departments.md docs/design/departments.openapi.yaml
+    python .github/scripts/design_check.py docs/design/departments.md docs/design/departments.openapi.yaml --facts
 
-Код возврата: 0 — замечаний нет, 1 — есть замечания, 2 — документ не прочитан.
-С ключом --facts печатает только разобранные таблицы для бота и возвращает 0,
-если документ прочитан, даже когда есть замечания.
+Код возврата: 0 — замечаний нет, 1 — есть замечания, 2 — файл не прочитан.
+С ключом --facts печатает только факты и возвращает 0, если файлы прочитаны.
+Зависимости: openapi-spec-validator, jsonschema, PyYAML.
 """
 
 import argparse
@@ -19,33 +19,48 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-TEMPLATE = "docs/design/template.md"
-SECTIONS = ("Требования и допущения", "Модель данных", "Контракты API", "Сценарии проверки")
-FREE_FORM_SECTIONS = SECTIONS[:2]
-DEFAULT_RULES = ("П1", "П2", "П3", "П4")
-DEFAULT_MIN_OPERATIONS = 6
-METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
-OPERATION_HEADER = "| ID | Метод | Путь | Назначение | Успех | Ошибки |"
-OPERATION_COLUMNS = {  # Колонка таблицы → поле Operation.
-    "id": "id",
-    "метод": "method",
-    "путь": "path",
-    "успех": "success",
-    "ошибки": "errors",
-}
+import yaml
+from jsonschema.exceptions import ValidationError
+from jsonschema.validators import Draft202012Validator
+from openapi_spec_validator import validate
+
+DOC_TEMPLATE = "docs/design/template.md"
+SPEC_TEMPLATE = "docs/design/template.openapi.yaml"
+DOC_SECTIONS = ("Требования и допущения", "Модель данных", "Контракты API", "Сценарии проверки")
+FREE_FORM_SECTIONS = DOC_SECTIONS[:3]
 SCENARIO_HEADER = "| ID | Сценарий | Операции | Правило | Ожидаемый результат |"
-SCENARIO_COLUMNS = {"id": "id", "правило": "rule", "ожидаемый результат": "expected"}
+SCENARIO_COLUMNS = ("id", "операции", "правило", "ожидаемый результат")
 LABELS = {
     "id": "ID",
-    "метод": "Метод",
-    "путь": "Путь",
-    "успех": "Успех",
-    "ошибки": "Ошибки",
+    "операции": "Операции",
     "правило": "Правило",
     "ожидаемый результат": "Ожидаемый результат",
 }
+DEFAULT_RULES = ("П1", "П2", "П3", "П4")
+DEFAULT_MIN_OPERATIONS = 6
+METHODS = ("get", "post", "put", "patch", "delete")
+API_PREFIX = "/api/"
+EXAMPLES_VERSION = "3.1"  # С этой версии схемы — обычный JSON Schema, примеры сверяем с ними.
 MIN_SECTION_CHARS = 40
 MAX_REPORTED = 40
+
+# Операции, которые уже есть в JSON API. Контракт описывает только новые.
+# Список сверяется с приложением тестом test_existing_operations_match_app.
+EXISTING_OPERATIONS = frozenset(
+    (
+        ("get", "/api/clinics"),
+        ("get", "/api/doctors"),
+        ("get", "/api/slots"),
+        ("get", "/api/patients"),
+        ("post", "/api/patients"),
+        ("get", "/api/patients/{}"),
+        ("get", "/api/appointments"),
+        ("post", "/api/appointments"),
+        ("get", "/api/appointments/{}"),
+        ("post", "/api/appointments/{}/cancel"),
+        ("post", "/api/appointments/{}/complete"),
+    )
+)
 
 COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 PLACEHOLDER = "{{"
@@ -53,6 +68,7 @@ HEADING = re.compile(r"(#{1,6})\s+(.*?)\s*#*\s*$")
 FENCE = re.compile(r"(`{3,}|~{3,})")
 RULE = re.compile(r"П\d+", re.IGNORECASE)
 STATUS = re.compile(r"(?<!\d)[1-5]\d{2}(?!\d)")
+PATH_PARAMETER = re.compile(r"\{[^{}]+\}")
 NO_RULE = frozenset(("", "—", "–", "-", "нет"))
 
 
@@ -69,33 +85,12 @@ class Table:
     rows: list[list[str]]
     line: int  # Номер строки с заголовком.
 
-    @property
-    def end(self) -> int:
-        """Номер строки после последней строки таблицы."""
-        return self.line + 2 + len(self.rows)
-
 
 @dataclass
 class Structure:
     headings: list[Heading] = field(default_factory=list)
     tables: list[Table] = field(default_factory=list)
     fenced: set[int] = field(default_factory=set)  # Строки внутри блоков кода.
-    openings: set[int] = field(default_factory=set)  # Строки, открывающие блок кода.
-
-
-@dataclass
-class Operation:
-    id: str = ""
-    method: str = ""
-    path: str = ""
-    success: str = ""
-    errors: str = ""
-    line: int = 0
-    examples: int = 0
-
-    @property
-    def label(self) -> str:
-        return f"Операция {self.id}" if self.id else f"Операция (строка {self.line})"
 
 
 @dataclass
@@ -116,14 +111,77 @@ class Scenario:
 
 
 @dataclass
+class Operation:
+    method: str
+    path: str
+    data: dict = field(repr=False)
+    operation_id: str = ""
+    line: int = 0
+
+    @property
+    def label(self) -> str:
+        if self.operation_id:
+            return f"Операция {self.operation_id}"
+        return f"Операция {self.method.upper()} {self.path}"
+
+    @property
+    def responses(self) -> dict:
+        responses = self.data.get("responses")
+        return responses if isinstance(responses, dict) else {}
+
+    @property
+    def success(self) -> list[str]:
+        return [code for code in self.responses if code.startswith("2")]
+
+    @property
+    def errors(self) -> list[str]:
+        return [code for code in self.responses if code[:1] in "45"]
+
+    @property
+    def has_request_body(self) -> bool:
+        return isinstance(self.data.get("requestBody"), dict)
+
+    @property
+    def responses_without_example(self) -> list[str]:
+        """Ответы, у которых объявлено тело, но нет примера."""
+        return [
+            code
+            for code in (*self.success, *self.errors)
+            if content_of(self.responses[code]) and not self.pairs(self.responses[code])
+        ]
+
+    def pairs(self, container: object) -> list[tuple[object, object]]:
+        """Пары (схема, пример) для сравнения примеров со схемами."""
+        return [
+            (media.get("schema"), example)
+            for media in content_of(container).values()
+            for example in examples_of(media)
+        ]
+
+    @property
+    def has_request_example(self) -> bool:
+        return bool(self.pairs(self.data.get("requestBody")))
+
+    @property
+    def has_success_example(self) -> bool:
+        return any(self.pairs(self.responses[code]) for code in self.success)
+
+    @property
+    def has_error_example(self) -> bool:
+        return any(self.pairs(self.responses[code]) for code in self.errors)
+
+
+@dataclass
 class Report:
     rules: tuple[str, ...]
     sections: dict[str, bool] = field(default_factory=dict)
     operations: list[Operation] = field(default_factory=list)
     scenarios: list[Scenario] = field(default_factory=list)
-    problems: list[str] = field(default_factory=list)
+    schemas: list[str] = field(default_factory=list)
+    spec_version: str = ""
     filled_lines: int = 0
     chars: int = 0
+    problems: list[str] = field(default_factory=list)
 
     @property
     def covered_rules(self) -> set[str]:
@@ -150,6 +208,18 @@ def strip_comments(text: str) -> str:
     return COMMENT.sub(lambda match: "\n" * match.group().count("\n"), text)
 
 
+def placeholders(text: str, fenced: Iterable[int] = ()) -> list[int]:
+    """Номера строк с незаполненной заглушкой {{…}} вне блоков кода."""
+    return [
+        number
+        for number, line in enumerate(text.split("\n"), start=1)
+        if PLACEHOLDER in line and number not in fenced
+    ]
+
+
+# --- Markdown -----------------------------------------------------------------------------------
+
+
 def split_row(line: str) -> list[str]:
     line = line.strip()
     if line.startswith("|"):
@@ -173,7 +243,6 @@ def parse_markdown(lines: list[str]) -> Structure:
         marker = FENCE.match(line.lstrip())
         if marker:
             closing = marker.group(1)[0] * len(marker.group(1))
-            structure.openings.add(index + 1)
             index += 1
             while index < len(lines) and not lines[index].lstrip().startswith(closing):
                 structure.fenced.add(index + 1)
@@ -223,203 +292,14 @@ def find_table(tables: list[Table], body: range | None, keys: Iterable[str]) -> 
     )
 
 
-def id_pattern(identifiers: Iterable[str]) -> re.Pattern[str]:
-    alternatives = "|".join(re.escape(item) for item in sorted(identifiers, key=len, reverse=True))
-    return re.compile(rf"(?<![\w-])(?:{alternatives})(?![\w-])")
-
-
-def count_examples(
-    lines: list[str],
-    structure: Structure,
-    body: range,
-    table: Table,
-    identifiers: list[str],
-) -> dict[str, int]:
-    """Блок кода относится к операциям, названным в ближайшей строке над ним."""
-    counts = dict.fromkeys(identifiers, 0)
-    if not identifiers:
-        return counts
-    pattern = id_pattern(identifiers)
-    current: list[str] = []
-    for number in body:
-        if table.line <= number < table.end or number in structure.fenced:
-            continue
-        if number in structure.openings:
-            for identifier in current:
-                counts[identifier] += 1
-            continue
-        mentioned = list(dict.fromkeys(pattern.findall(lines[number - 1])))
-        if mentioned:
-            current = mentioned
-    return counts
-
-
 def missing_columns(columns: dict[str, int], required: Iterable[str]) -> str:
     return ", ".join(f"«{LABELS[key]}»" for key in required if key not in columns)
 
 
-def read_operations(
-    table: Table,
-    lines: list[str],
-    structure: Structure,
-    body: range,
-    report: Report,
-    min_operations: int,
-) -> set[str]:
-    columns = column_index(table.header)
-    missing = missing_columns(columns, OPERATION_COLUMNS)
-    if missing:
-        report.problems.append(
-            f"В таблице операций не хватает колонок: {missing}. "
-            f"Образец заголовка: {OPERATION_HEADER}"
-        )
-        return set()
-    seen: set[str] = set()
-    for offset, row in enumerate(table.rows):
-        if not any(row):
-            continue
-        if len(row) != len(table.header):
-            report.problems.append(
-                f"Строка {table.line + 2 + offset} таблицы операций: "
-                f"{len(row)} ячеек вместо {len(table.header)}."
-            )
-            continue
-        operation = Operation(
-            **{name: row[columns[key]] for key, name in OPERATION_COLUMNS.items()},
-            line=table.line + 2 + offset,
-        )
-        report.operations.append(operation)
-        if not operation.id:
-            report.problems.append(f"Строка {operation.line} таблицы операций: не заполнен ID.")
-        elif operation.id in seen:
-            report.problems.append(f"{operation.label}: ID повторяется.")
-        seen.add(operation.id)
-        if operation.method.upper() not in METHODS:
-            report.problems.append(
-                f"{operation.label}: метод «{operation.method}» не распознан, "
-                "допустимы " + ", ".join(METHODS) + "."
-            )
-        if not re.fullmatch(r"/\S*", operation.path):
-            report.problems.append(
-                f"{operation.label}: путь «{operation.path}» должен начинаться с /."
-            )
-        if not re.fullmatch(r"[23]\d{2}", operation.success):
-            report.problems.append(
-                f"{operation.label}: в «Успехе» нужен код 2xx или 3xx, а указан «{operation.success}»."
-            )
-        codes = [code.strip() for code in re.split(r"[,;]", operation.errors) if code.strip()]
-        if any(not re.fullmatch(r"[45]\d{2}", code) and code not in NO_RULE for code in codes):
-            report.problems.append(
-                f"{operation.label}: в «Ошибках» нужны коды 4xx или 5xx через запятую "
-                f"либо прочерк, а указано «{operation.errors}»."
-            )
-    examples = count_examples(
-        lines, structure, body, table, [item.id for item in report.operations if item.id]
-    )
-    for operation in report.operations:
-        operation.examples = examples.get(operation.id, 0)
-        if operation.id and not operation.examples:
-            report.problems.append(
-                f"{operation.label}: нет примера. После таблицы нужен заголовок или строка "
-                f"с «{operation.id}» и блок кода с запросом и ответом."
-            )
-    if len(report.operations) < min_operations:
-        report.problems.append(
-            f"В таблице операций {len(report.operations)} "
-            f"{plural(len(report.operations), 'строка', 'строки', 'строк')}, а нужно не меньше "
-            f"{min_operations}: не все действия администратора покрыты."
-        )
-    return seen
-
-
-def read_scenarios(table: Table, known: set[str], report: Report) -> None:
-    columns = column_index(table.header)
-    missing = missing_columns(columns, SCENARIO_COLUMNS)
-    if missing:
-        report.problems.append(
-            f"В таблице сценариев не хватает колонок: {missing}. "
-            f"Образец заголовка: {SCENARIO_HEADER}"
-        )
-        return
-    seen: set[str] = set()
-    for offset, row in enumerate(table.rows):
-        if not any(row):
-            continue
-        if len(row) != len(table.header):
-            report.problems.append(
-                f"Строка {table.line + 2 + offset} таблицы сценариев: "
-                f"{len(row)} ячеек вместо {len(table.header)}."
-            )
-            continue
-        scenario = Scenario(line=table.line + 2 + offset)
-        for key, name in SCENARIO_COLUMNS.items():
-            setattr(scenario, name, row[columns[key]])
-        cell = scenario.rule.strip()
-        tokens = list(dict.fromkeys(token.upper() for token in RULE.findall(cell)))
-        scenario.rule = ", ".join(tokens)
-        if tokens:
-            scenario.rule = ", ".join(tokens)
-        elif cell.casefold() not in NO_RULE:
-            report.problems.append(
-                f"{scenario.label}: в колонке «Правило» не распознан номер — "
-                "укажите П1–П4 или прочерк."
-            )
-        if not scenario.expected:
-            report.problems.append(f"{scenario.label}: не заполнен ожидаемый результат.")
-        elif tokens and not any(
-            400 <= int(code) <= 599 for code in STATUS.findall(scenario.expected)
-        ):
-            report.problems.append(
-                f"{scenario.label}: в негативном сценарии назовите код ошибки, например 409."
-            )
-        if "операции" in columns:
-            references = [
-                item.strip()
-                for item in re.split(r"[,;]", row[columns["операции"]])
-                if item.strip() and item.strip() not in NO_RULE
-            ]
-            scenario.operations = references
-            unknown = sorted(set(references) - known)
-            if unknown:
-                report.problems.append(
-                    f"{scenario.label}: в «Операциях» нет такой операции в таблице: "
-                    + ", ".join(unknown)
-                    + "."
-                )
-        report.scenarios.append(scenario)
-        if not scenario.id:
-            report.problems.append(f"Строка {scenario.line} таблицы сценариев: не заполнен ID.")
-        elif scenario.id in seen:
-            report.problems.append(f"{scenario.label}: ID повторяется.")
-        seen.add(scenario.id)
-    if not any(not scenario.rule and scenario.id for scenario in report.scenarios):
-        report.problems.append(
-            "Нет позитивного сценария: нужен успешный путь с прочерком в колонке «Правило»."
-        )
-    for rule in report.rules:
-        if rule not in report.covered_rules:
-            report.problems.append(
-                f"Нет сценария на нарушение правила {rule}: "
-                "нужен негативный сценарий с этим номером."
-            )
-
-
-def check(
-    text: str,
-    *,
-    rules: tuple[str, ...] = DEFAULT_RULES,
-    min_operations: int = DEFAULT_MIN_OPERATIONS,
-) -> Report:
-    report = Report(rules=rules)
-    text = strip_comments(text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n"))
-    lines = text.split("\n")
-    structure = parse_markdown(lines)
-    headings, tables, fenced = structure.headings, structure.tables, structure.fenced
-    report.filled_lines = sum(1 for line in lines if line.strip())
-    report.chars = len(re.sub(r"\s+", "", text))
-
+def section_bodies(headings: list[Heading], count: int, report: Report) -> dict[str, range]:
+    """Тела обязательных разделов документа: номер строки заголовка + 1 … до следующего."""
     bodies: dict[str, range] = {}
-    for title in SECTIONS:
+    for title in DOC_SECTIONS:
         found = [heading for heading in headings if normalize(heading.title) == normalize(title)]
         report.sections[title] = bool(found)
         if not found:
@@ -433,19 +313,28 @@ def check(
             )
         end = next(
             (h.line for h in headings if h.line > first.line and h.level <= first.level),
-            len(lines) + 1,
+            count + 1,
         )
         bodies[title] = range(first.line + 1, end)
+    return bodies
 
+
+def check_document(text: str, operations: list[Operation], report: Report) -> None:
+    text = strip_comments(text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n"))
+    lines = text.split("\n")
+    structure = parse_markdown(lines)
+    report.filled_lines = sum(1 for line in lines if line.strip())
+    report.chars = len(re.sub(r"\s+", "", text))
+    bodies = section_bodies(structure.headings, len(lines), report)
+
+    marks = placeholders(text, structure.fenced)
     for title, body in bodies.items():
-        placeholders = [
-            number for number in body if number not in fenced and PLACEHOLDER in lines[number - 1]
-        ]
-        if placeholders:
-            shown = ", ".join(str(number) for number in placeholders[:5])
-            if len(placeholders) > 5:
+        inside = [number for number in marks if number in body]
+        if inside:
+            shown = ", ".join(str(number) for number in inside[:5])
+            if len(inside) > 5:
                 shown += "…"
-            word = "строка" if len(placeholders) == 1 else "строки"
+            word = "строка" if len(inside) == 1 else "строки"
             report.problems.append(
                 f"В разделе «{title}» осталась незаполненная заглушка {{{{…}}}} ({word} {shown})."
             )
@@ -453,62 +342,392 @@ def check(
         body = bodies.get(title)
         if body is None:
             continue
-        content = "".join(lines[number - 1] for number in body if number not in fenced)
+        content = "".join(lines[number - 1] for number in body if number not in structure.fenced)
         if len(re.sub(r"[\s|#*-]", "", content)) < MIN_SECTION_CHARS:
             report.problems.append(f"Раздел «{title}» пуст или почти пуст.")
 
-    body = bodies.get("Контракты API")
-    known: set[str] = set()
-    if body is not None:
-        table = find_table(tables, body, ("метод", "путь"))
-        if table is None:
-            report.problems.append(
-                "В разделе «Контракты API» нет таблицы операций. "
-                f"Образец заголовка: {OPERATION_HEADER}"
-            )
-        else:
-            known = read_operations(table, lines, structure, body, report, min_operations)
-
     body = bodies.get("Сценарии проверки")
     if body is not None:
-        table = find_table(tables, body, ("правило", "ожидаемый результат"))
+        table = find_table(structure.tables, body, ("правило", "ожидаемый результат"))
         if table is None:
             report.problems.append(
                 "В разделе «Сценарии проверки» нет таблицы сценариев. "
                 f"Образец заголовка: {SCENARIO_HEADER}"
             )
         else:
-            read_scenarios(table, known, report)
+            read_scenarios(table, operations, report)
+
+
+def read_scenarios(table: Table, operations: list[Operation], report: Report) -> None:
+    columns = column_index(table.header)
+    missing = missing_columns(columns, SCENARIO_COLUMNS)
+    if missing:
+        report.problems.append(
+            f"В таблице сценариев не хватает колонок: {missing}. "
+            f"Образец заголовка: {SCENARIO_HEADER}"
+        )
+        return
+    known = {item.operation_id for item in operations if item.operation_id}
+    seen: set[str] = set()
+    used: set[str] = set()
+    for offset, row in enumerate(table.rows):
+        if not any(row):
+            continue
+        if len(row) != len(table.header):
+            report.problems.append(
+                f"Строка {table.line + 2 + offset} таблицы сценариев: "
+                f"{len(row)} ячеек вместо {len(table.header)}."
+            )
+            continue
+        scenario = Scenario(line=table.line + 2 + offset)
+        scenario.id = row[columns["id"]]
+        scenario.expected = row[columns["ожидаемый результат"]]
+        cell = row[columns["правило"]].strip()
+        tokens = list(dict.fromkeys(token.upper() for token in RULE.findall(cell)))
+        scenario.rule = ", ".join(tokens)
+        if cell.casefold() not in NO_RULE and not tokens:
+            report.problems.append(
+                f"{scenario.label}: в колонке «Правило» не распознан номер — "
+                "укажите П1–П4 или прочерк."
+            )
+        if not scenario.expected:
+            report.problems.append(f"{scenario.label}: не заполнен ожидаемый результат.")
+        elif tokens and not any(
+            400 <= int(code) <= 599 for code in STATUS.findall(scenario.expected)
+        ):
+            report.problems.append(
+                f"{scenario.label}: в негативном сценарии назовите код ошибки, например 409."
+            )
+        scenario.operations = [
+            item.strip()
+            for item in re.split(r"[,;]", row[columns["операции"]])
+            if item.strip() and item.strip() not in NO_RULE
+        ]
+        if known:
+            unknown = sorted(set(scenario.operations) - known)
+            if unknown:
+                report.problems.append(
+                    f"{scenario.label}: в «Операциях» нет такого operationId в спецификации: "
+                    + ", ".join(unknown)
+                    + "."
+                )
+        used.update(scenario.operations)
+        report.scenarios.append(scenario)
+        if not scenario.id:
+            report.problems.append(f"Строка {scenario.line} таблицы сценариев: не заполнен ID.")
+        elif scenario.id in seen:
+            report.problems.append(f"{scenario.label}: ID повторяется.")
+        seen.add(scenario.id)
+    if not any(not scenario.rule and scenario.id for scenario in report.scenarios):
+        report.problems.append(
+            "Нет позитивного сценария: нужен успешный путь с прочерком в колонке «Правило»."
+        )
+    for rule in report.rules:
+        if rule not in report.covered_rules:
+            report.problems.append(
+                f"Нет сценария на нарушение правила {rule}: нужен негативный сценарий с этим номером."
+            )
+    for item in operations:
+        if item.operation_id and item.operation_id not in used:
+            report.problems.append(
+                f"{item.label} не входит ни в один сценарий: добавьте сценарий с этим operationId."
+            )
+
+
+# --- Спецификация OpenAPI -----------------------------------------------------------------------
+
+
+def load_spec(text: str) -> tuple[object | None, list[str]]:
+    """Читает YAML; вторым — замечания чтения, если файл не разобрался."""
+    try:
+        spec = yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        mark = getattr(error, "problem_mark", None) or getattr(error, "context_mark", None)
+        where = f" в строке {mark.line + 1}, колонке {mark.column + 1}" if mark else ""
+        problem = getattr(error, "problem", None) or "синтаксическая ошибка"
+        return None, [f"Спецификация не читается как YAML{where}: {problem}."]
+    if spec is None:
+        return None, ["Спецификация пуста: в файле нет YAML-документа."]
+    return spec, []
+
+
+def compose_lines(text: str) -> dict[str, int]:
+    """«метод путь» → номер строки operationId: чтобы указывать место замечания."""
+    lines: dict[str, int] = {}
+    try:
+        root = yaml.compose(text)
+    except yaml.YAMLError:
+        return lines
+    if not isinstance(root, yaml.MappingNode):
+        return lines
+
+    def value_of(node: yaml.MappingNode, key: str) -> yaml.Node | None:
+        for key_node, value_node in node.value:
+            if isinstance(key_node, yaml.ScalarNode) and key_node.value == key:
+                return value_node
+        return None
+
+    paths = value_of(root, "paths")
+    if not isinstance(paths, yaml.MappingNode):
+        return lines
+    for path_node, item in paths.value:
+        if not isinstance(item, yaml.MappingNode):
+            continue
+        for method_node, operation in item.value:
+            if not isinstance(operation, yaml.MappingNode):
+                continue
+            anchor = value_of(operation, "operationId") or path_node
+            lines[f"{method_node.value} {path_node.value}"] = anchor.start_mark.line + 1
+    return lines
+
+
+def content_of(container: object) -> dict:
+    """Медиатипы блока requestBody или ответа."""
+    content = container.get("content") if isinstance(container, dict) else None
+    return content if isinstance(content, dict) else {}
+
+
+def examples_of(media: object) -> list[object]:
+    """Примеры медиатипа: поле example или карта examples."""
+    if not isinstance(media, dict):
+        return []
+    if "example" in media:
+        return [media["example"]]
+    named = media.get("examples")
+    if isinstance(named, dict):
+        return [
+            item["value"] for item in named.values() if isinstance(item, dict) and "value" in item
+        ]
+    return []
+
+
+def read_operations(spec: object, lines: dict[str, int]) -> list[Operation]:
+    """Операции спецификации без оценки: они нужны для фактов даже при замечаниях."""
+    paths = spec.get("paths") if isinstance(spec, dict) else None
+    operations = []
+    for path, item in paths.items() if isinstance(paths, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        for method, data in item.items():
+            if method in METHODS and isinstance(data, dict):
+                operations.append(
+                    Operation(
+                        method,
+                        str(path),
+                        data,
+                        str(data.get("operationId") or ""),
+                        lines.get(f"{method} {path}", 0),
+                    )
+                )
+    return operations
+
+
+def stringify_codes(spec: object) -> None:
+    """Коды ответов без кавычек YAML читает как числа: приводим к строкам до проверки."""
+    paths = spec.get("paths") if isinstance(spec, dict) else None
+    for item in paths.values() if isinstance(paths, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        for data in item.values():
+            responses = data.get("responses") if isinstance(data, dict) else None
+            if isinstance(responses, dict):
+                data["responses"] = {str(code): value for code, value in responses.items()}
+
+
+def resolve_pointer(pointer: object, spec: dict) -> object | None:
+    """Локальная ссылка вида #/components/schemas/Note → фрагмент спецификации."""
+    if not isinstance(pointer, str) or not pointer.startswith("#/"):
+        return None
+    target: object = spec
+    for segment in pointer[2:].split("/"):
+        segment = segment.replace("~1", "/").replace("~0", "~")
+        if isinstance(target, dict):
+            target = target.get(segment)
+        elif isinstance(target, list) and segment.isdigit() and int(segment) < len(target):
+            target = target[int(segment)]
+        else:
+            return None
+    return target
+
+
+def dereference(schema: object, spec: dict, depth: int = 0) -> object:
+    """Подставляет схемы вместо локальных $ref, чтобы пример сверялся с полной схемой."""
+    if depth > 20:
+        return schema
+    if isinstance(schema, list):
+        return [dereference(item, spec, depth + 1) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    if "$ref" in schema:
+        target = resolve_pointer(schema["$ref"], spec)
+        if target is not None:
+            return dereference(target, spec, depth + 1)
+    return {key: dereference(value, spec, depth + 1) for key, value in schema.items()}
+
+
+def check_examples(spec: dict, operations: list[Operation], report: Report) -> None:
+    """Примеры обязаны соответствовать своим схемам, а пример ошибки — иметь detail."""
+
+    def compare(schema: object, example: object, what: str) -> None:
+        if schema is None:
+            return
+        try:
+            Draft202012Validator(dereference(schema, spec)).validate(example)
+        except ValidationError as error:
+            place = "/".join(str(part) for part in error.absolute_path) or "корень"
+            report.problems.append(
+                f"{what}: пример не соответствует схеме — {error.message} (в примере: {place})."
+            )
+        except Exception as error:  # Неразрешённая или циклическая ссылка $ref.
+            report.problems.append(f"{what}: не удалось сверить пример со схемой — {error}.")
+
+    for item in operations:
+        if item.has_request_body:
+            for schema, example in item.pairs(item.data["requestBody"]):
+                compare(schema, example, f"{item.label}, запрос")
+        for code in (*item.success, *item.errors):
+            for schema, example in item.pairs(item.responses[code]):
+                compare(schema, example, f"{item.label}, ответ {code}")
+        for code in item.errors:
+            for _, example in item.pairs(item.responses[code]):
+                if not isinstance(example, dict) or "detail" not in example:
+                    report.problems.append(
+                        f"{item.label}, ответ {code}: пример ошибки должен быть объектом с ключом "
+                        "detail — так оформлены ошибки существующего API."
+                    )
+
+
+def report_placeholders(marks: list[int], where: str, report: Report) -> None:
+    shown = ", ".join(str(number) for number in marks[:8])
+    if len(marks) > 8:
+        shown += "…"
+    word = "строка" if len(marks) == 1 else "строки"
+    report.problems.append(
+        f"В {where} остались незаполненные заглушки {{{{…}}}} ({word} {shown}). "
+        "Замените их своим содержанием."
+    )
+
+
+def check_spec(text: str, report: Report, min_operations: int) -> list[Operation]:
+    # Заглушки проверяем до разбора YAML: с ними файл может не читаться или читать странно.
+    marks = placeholders(text)
+    if marks:
+        report_placeholders(marks, "спецификации", report)
+        return []
+    spec, problems = load_spec(text)
+    report.problems.extend(problems)
+    lines = compose_lines(text)
+    if spec is None:
+        return []
+    operations = read_operations(spec, lines)
+    report.operations = operations
+    if not isinstance(spec, dict):
+        report.problems.append(
+            "Спецификация должна быть объектом OpenAPI и начинаться с openapi: 3.1.0."
+        )
+        return operations
+    report.spec_version = str(spec.get("openapi", ""))
+    components = spec.get("components")
+    schemas = components.get("schemas") if isinstance(components, dict) else None
+    report.schemas = sorted(schemas) if isinstance(schemas, dict) else []
+
+    stringify_codes(spec)
+    try:
+        validate(spec)
+    except ValidationError as error:
+        place = "/".join(str(part) for part in error.absolute_path) or "корень"
+        report.problems.append(
+            f"Спецификация не проходит стандартную проверку OpenAPI: {error.message} (место: {place})."
+        )
+        return operations
+    except Exception as error:  # Ссылки $ref и другие ошибки валидатора.
+        report.problems.append(f"Спецификация не проходит стандартную проверку OpenAPI: {error}.")
+        return operations
+
+    if len(operations) < min_operations:
+        report.problems.append(
+            f"В спецификации {len(operations)} "
+            f"{plural(len(operations), 'операция', 'операции', 'операций')}, а нужно не меньше "
+            f"{min_operations}: не все действия администратора покрыты."
+        )
+    for item in operations:
+        at = f" (строка {item.line})" if item.line else ""
+        if not item.path.startswith(API_PREFIX):
+            report.problems.append(
+                f"{item.label}: путь должен начинаться с {API_PREFIX} — там живёт JSON API."
+            )
+        if not item.operation_id:
+            report.problems.append(
+                f"{item.label}{at}: нет operationId — по нему сценарии ссылаются на операцию."
+            )
+        if not item.success:
+            report.problems.append(f"{item.label}: нет ответа с кодом успеха 2xx.")
+        if not item.errors:
+            report.problems.append(f"{item.label}: нет ответа с кодом ошибки 4xx.")
+        if item.has_request_body and not item.has_request_example:
+            report.problems.append(f"{item.label}: нет примера тела запроса.")
+        for code in item.responses_without_example:
+            report.problems.append(f"{item.label}: нет примера ответа {code}.")
+        if item.errors and not item.has_error_example:
+            report.problems.append(f"{item.label}: нет примера ответа с ошибкой.")
+        if (item.method, PATH_PARAMETER.sub("{}", item.path)) in EXISTING_OPERATIONS:
+            report.problems.append(
+                f"{item.label}: операция уже существует в API. Контракт описывает только новые; "
+                "изменение существующей опишите словами в разделе «Контракты API»."
+            )
+    if report.spec_version.startswith(EXAMPLES_VERSION):
+        check_examples(spec, operations, report)
+    else:
+        report.problems.append(
+            f"Версия OpenAPI {report.spec_version or 'не указана'}: укажите openapi: 3.1.0 — "
+            "в той же версии FastAPI описывает текущий API."
+        )
+    return operations
+
+
+def check(
+    document: str,
+    spec: str,
+    *,
+    rules: tuple[str, ...] = DEFAULT_RULES,
+    min_operations: int = DEFAULT_MIN_OPERATIONS,
+) -> Report:
+    report = Report(rules=rules)
+    operations = check_spec(spec, report, min_operations)
+    check_document(document, operations, report)
     return report
 
 
-def facts(report: Report, name: str) -> str:
-    """Разобранные таблицы для промпта бота: модель получает факты, а не пересказ."""
+def facts(report: Report, document: str, spec: str) -> str:
+    """Разобранные операции и сценарии для промпта бота: модель получает факты, а не пересказ."""
+
+    def state(present: object) -> str:
+        return "есть" if present else "нет"
+
     out = [
-        f"- Документ: {name}; непустых строк: {report.filled_lines}; знаков без пробелов: {report.chars}",
+        f"- Документ: {document}; непустых строк: {report.filled_lines}; знаков без пробелов: {report.chars}",
         "- Разделы: "
-        + "; ".join(
-            f"«{title}» — {'есть' if present else 'нет'}"
-            for title, present in report.sections.items()
-        ),
-        f"- Операций в таблице: {len(report.operations)}",
+        + "; ".join(f"«{title}» — {state(present)}" for title, present in report.sections.items()),
+        f"- Спецификация: {spec}; OpenAPI {report.spec_version or '?'}; операций: {len(report.operations)}; "
+        f"схемы: {', '.join(report.schemas) or '—'}",
     ]
-    out += [
-        f"  - {item.id or '?'} {item.method} {item.path}: успех {item.success or '?'}; "
-        f"ошибки: {item.errors or '—'}; блоков кода в примере: {item.examples}"
-        for item in report.operations
-    ]
-    untitled = [item.id for item in report.scenarios if item.id and not item.rule]
+    for item in report.operations:
+        out.append(
+            f"  - {item.method.upper()} {item.path} → {item.operation_id or '?'}: "
+            f"успех {', '.join(item.success) or '—'}; ошибки {', '.join(item.errors) or '—'}; "
+            f"примеры — запрос: {state(item.has_request_example)}, успех: {state(item.has_success_example)}, "
+            f"ошибка: {state(item.has_error_example)}"
+        )
+    positive = [item.id for item in report.scenarios if item.id and not item.rule]
     out.append(
-        f"- Сценариев: {len(report.scenarios)}, из них без номера правила: {len(untitled)} "
-        f"({', '.join(untitled) or '—'})"
+        f"- Сценариев: {len(report.scenarios)}, из них без номера правила: {len(positive)} "
+        f"({', '.join(positive) or '—'})"
     )
     for rule in (*report.rules, *sorted(report.covered_rules - set(report.rules))):
         ids = [item.id for item in report.scenarios if item.id and rule in item.rules]
         out.append(f"  - {rule}: {', '.join(ids) or 'нет сценария'}")
     out.append(
-        "- Замечаний проверки структуры: "
-        + ("нет" if not report.problems else str(len(report.problems)))
+        "- Замечаний проверки: " + ("нет" if not report.problems else str(len(report.problems)))
     )
     return "\n".join(out)
 
@@ -517,43 +736,58 @@ def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if stream is not None:
             stream.reconfigure(errors="replace")
-    parser = argparse.ArgumentParser(description="Проверить структуру документа проектирования.")
-    parser.add_argument(
-        "document", type=Path, help="путь к документу, например docs/design/departments.md"
+    parser = argparse.ArgumentParser(
+        description="Проверить документ проектирования и контракт API."
     )
-    parser.add_argument("--facts", action="store_true", help="вывести разобранные таблицы для бота")
+    parser.add_argument("document", type=Path, help="Markdown, например docs/design/departments.md")
+    parser.add_argument(
+        "spec", type=Path, help="OpenAPI, например docs/design/departments.openapi.yaml"
+    )
+    parser.add_argument(
+        "--facts", action="store_true", help="вывести разобранные операции и сценарии для бота"
+    )
     parser.add_argument(
         "--rules", default=",".join(DEFAULT_RULES), help="номера правил через запятую"
     )
     parser.add_argument("--min-operations", type=int, default=DEFAULT_MIN_OPERATIONS)
     args = parser.parse_args(argv)
-    if not args.document.exists():
-        print(
-            f"Документ проектирования не найден: {args.document}. "
-            f"Скопируйте {TEMPLATE} в этот путь и заполните."
-        )
-        return 2
-    try:
-        text = args.document.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError) as error:
-        print(f"Документ не прочитан: {args.document}: {error}", file=sys.stderr)
-        return 2
+    for path, template, what in (
+        (args.document, DOC_TEMPLATE, "Документ проектирования"),
+        (args.spec, SPEC_TEMPLATE, "Контракт API"),
+    ):
+        if not path.exists():
+            print(f"{what} не найден: {path}. Скопируйте {template} в этот путь и заполните.")
+            return 2
+    texts = {}
+    for path in (args.document, args.spec):
+        try:
+            texts[path] = path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as error:
+            print(f"Файл не прочитан: {path}: {error}", file=sys.stderr)
+            return 2
     rules = tuple(rule.strip().upper() for rule in args.rules.split(",") if rule.strip())
-    report = check(text, rules=rules, min_operations=args.min_operations)
+    report = check(
+        texts[args.document],
+        texts[args.spec],
+        rules=rules,
+        min_operations=args.min_operations,
+    )
+    names = (args.document.as_posix(), args.spec.as_posix())
     if args.facts:
-        # Режим фактов для бота: код возврата говорит только о том, что документ прочитан.
-        print(facts(report, args.document.as_posix()))
+        # Режим фактов для бота: код возврата говорит только о том, что файлы прочитаны.
+        print(facts(report, *names))
         return 0
     if report.problems:
-        print(f"Документ проектирования не проходит проверку: {args.document}")
+        print(f"Документ проектирования и контракт не проходят проверку: {names[0]}, {names[1]}")
         for number, problem in enumerate(report.problems[:MAX_REPORTED], start=1):
             print(f" {number}. {problem}")
         if len(report.problems) > MAX_REPORTED:
             print(f" … и ещё {len(report.problems) - MAX_REPORTED}.")
-        print(f"Образец документа: {TEMPLATE}")
+        print(f"Образцы: {DOC_TEMPLATE} и {SPEC_TEMPLATE}")
         return 1
     print(
-        f"Документ в порядке: операций {len(report.operations)}, сценариев {len(report.scenarios)}."
+        f"Документ и контракт в порядке: операций {len(report.operations)}, "
+        f"сценариев {len(report.scenarios)}."
     )
     return 0
 
