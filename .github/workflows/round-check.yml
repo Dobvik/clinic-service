@@ -158,8 +158,10 @@ jobs:
             state=$(jq -r .state <<< "$pull")
             author=$(jq -r .user.login <<< "$pull")
             [ -n "$sha" ] || sha=$(jq -r .head.sha <<< "$pull")
-            doc_blob=$(gh api "repos/$GH_REPO/contents/$DESIGN_DOC?ref=$sha" --jq .sha 2>/dev/null || true)
-            spec_blob=$(gh api "repos/$GH_REPO/contents/$DESIGN_SPEC?ref=$sha" --jq .sha 2>/dev/null || true)
+            # При 404 gh печатает тело ошибки в стандартный вывод, поэтому пустоту
+            # выставляем по коду возврата, а не «|| true».
+            doc_blob=$(gh api "repos/$GH_REPO/contents/$DESIGN_DOC?ref=$sha" --jq .sha 2>/dev/null) || doc_blob=""
+            spec_blob=$(gh api "repos/$GH_REPO/contents/$DESIGN_SPEC?ref=$sha" --jq .sha 2>/dev/null) || spec_blob=""
             # Отпечаток пары файлов: автозапуск срабатывает, когда изменился любой из них.
             blob="${doc_blob:-нет}+${spec_blob:-нет}"
             body=$(bot_body "$number")
@@ -242,7 +244,9 @@ jobs:
           set -euo pipefail
           mkdir -p "qa/$DESIGN_DIR"
           gh api "repos/$GH_REPO/contents/$DESIGN_DOC?ref=$SHA" > qa/doc.json
-          { gh api "repos/$GH_REPO/contents/$DESIGN_SPEC?ref=$SHA" || echo '{}'; } > qa/spec.json
+          # Контракта может не быть: тогда gh печатает ошибку в файл, и его перезаписываем.
+          gh api "repos/$GH_REPO/contents/$DESIGN_SPEC?ref=$SHA" > qa/spec.json 2>/dev/null \
+            || echo '{}' > qa/spec.json
           jq -r .content qa/doc.json | base64 --decode > "qa/$DESIGN_DOC"
           jq -r '.content // ""' qa/spec.json | base64 --decode > "qa/$DESIGN_SPEC" || true
           echo "$(jq -r .sha qa/doc.json)+$(jq -r '.sha // "нет"' qa/spec.json)" > qa/design.sha
