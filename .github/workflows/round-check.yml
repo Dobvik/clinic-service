@@ -22,7 +22,7 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: round-check-${{ github.event.pull_request.number || github.event.issue.number || 'all' }}
+  group: round-check-${{ github.event.number || 'all' }}
   cancel-in-progress: false
 
 env:

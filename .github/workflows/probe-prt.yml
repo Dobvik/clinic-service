@@ -1,0 +1,15 @@
+name: Проба pull_request_target
+
+# Временная диагностика: запускается ли на этом репозитории событие pull_request_target.
+# Удаляется после проверки.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ответить
+        run: echo "pull_request_target работает: PR №${{ github.event.pull_request.number }}"
