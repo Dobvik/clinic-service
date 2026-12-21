@@ -156,6 +156,28 @@ python .github/scripts/design_check.py docs/design/departments.md docs/design/de
 Контракт проверяет стандартный валидатор OpenAPI, а примеры в нём сверяются со схемами.
 Скрипт объясняет, что дополнить. Смысл проекта оценивает преподаватель.
 
+### Реализация по контракту (раунд 3)
+
+Реализация проверяется тем же способом — сравнением с контрактом и с master:
+
+```sh
+python .github/scripts/round3_check.py openapi                       # описание API приложения в JSON
+python .github/scripts/round3_check.py files --document docs/design/departments.md
+python .github/scripts/round3_check.py check \
+    --document docs/design/departments.md --contract docs/design/departments.openapi.yaml \
+    --openapi api.json --base-openapi api-master.json \
+    --tests tests --base-tests tests-master --base-results master-results.xml
+```
+
+Проверяется: каждая операция контракта есть в приложении с тем же `operationId`
+и новых операций вне контракта нет; существующие операции `/api/...` не изменились;
+у каждого сценария документа есть тест с тем же ID; тесты сценариев не проходят
+на master без реализации; ни один существующий тест не удалён. Команда `changes`
+проверяет раздел «Изменения контракта», если документ менялся после раунда 2.
+с фактами. В CI эти проверки выполняет job «Реализация (раунд 3)» — он включается переменной
+репозитория `ROUND=3`, сравнивает приложение с веткой master и оставляет боту артефакт
+с фактами.
+
 Автоматическая перезагрузка Python-кода:
 
 ```sh
