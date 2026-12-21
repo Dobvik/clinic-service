@@ -554,7 +554,9 @@ jobs:
               echo
               echo "### Замечания проверки реализации"
               echo
-              cat qa/implementation.md qa/changes.txt
+              # Только нумерованные строки: «Замечаний нет.» из changes рядом
+              # с реальными замечаниями выглядела бы противоречием.
+              grep -hE '^( *[0-9]+\.| … и ещё)' qa/implementation.md qa/changes.txt || true
               echo
             fi
             echo
