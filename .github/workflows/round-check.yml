@@ -243,7 +243,8 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.proceed == '1'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Модель в раунде 3 отвечает несколько минут; при сбое вызов повторяется до трёх раз.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -434,24 +435,31 @@ jobs:
                 '{model: env.LLM_MODEL, messages: [{role: "system", content: $rubric}, {role: "user", content: $user}], temperature: 0.2, max_tokens: 32000}' \
             > qa/payload.json
 
-          code=$(curl -sS -o qa/response.json -w '%{http_code}' --max-time 300 -X POST "$LLM_BASE_URL" \
-            -H "Authorization: Bearer $LLM_API_KEY" \
-            -H "x-opencode-session: round-$NUMBER" \
-            -H "User-Agent: clinic-qa-bot/2.0" \
-            -H "Content-Type: application/json" \
-            --data @qa/payload.json || echo '000')
-          if [ "$code" != "200" ]; then
-            echo "models call failed: http $code" >&2
-            head -c 500 qa/response.json >&2 || true
-            echo no > qa/ai_ok
-            exit 0
-          fi
-          jq -r '.choices[0].message.content // empty' qa/response.json > qa/ai.md
-          if [ ! -s qa/ai.md ]; then
-            echo "content is empty; finish_reason and response head:" >&2
-            jq -c '.choices[0] | {finish_reason, message}' qa/response.json 2>/dev/null | head -c 800 >&2 || true
-            echo no > qa/ai_ok
-          fi
+          # Вызов модели может затянуться (промпт раунда 3 велик) или вернуться пустым —
+          # поэтому до трёх попыток, и пустой ответ считается сбоем: иначе jq пишет «\n»,
+          # файл выглядит непустым и комментарий остаётся без вердикта и без заглушки.
+          echo no > qa/ai_ok
+          for attempt in 1 2 3; do
+            code=$(curl -sS -o qa/response.json -w '%{http_code}' --max-time 420 -X POST "$LLM_BASE_URL" \
+              -H "Authorization: Bearer $LLM_API_KEY" \
+              -H "x-opencode-session: round-$NUMBER-$attempt" \
+              -H "User-Agent: clinic-qa-bot/2.0" \
+              -H "Content-Type: application/json" \
+              --data @qa/payload.json || echo 000)
+            if [ "$code" = "200" ]; then
+              jq -r '.choices[0].message.content // empty' qa/response.json > qa/ai.md
+              if grep -q . qa/ai.md; then
+                rm -f qa/ai_ok
+                break
+              fi
+              reason=$(jq -r '.choices[0].finish_reason // "нет"' qa/response.json 2>/dev/null || true)
+              echo "попытка $attempt: пустой ответ модели, finish_reason=$reason" >&2
+            else
+              echo "models call failed: http $code (попытка $attempt)" >&2
+              head -c 500 qa/response.json >&2 || true
+            fi
+            [ "$attempt" = 3 ] || sleep 15
+          done
 
       - name: Опубликовать результат
         env:

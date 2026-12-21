@@ -82,6 +82,30 @@ jobs:
       - name: Проверить документ и контракт
         run: python .github/scripts/design_check.py "$DESIGN_DOC" "$DESIGN_SPEC"
 
+  round:
+    name: Раунд
+    # Раунд задаёт переменная репозитория ROUND. В pull request из форка контекст
+    # vars платформа не передаёт, поэтому значение читается через API с токеном
+    # задания. Выполняется только для pull request из форков — как проверки ниже.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      round: ${{ steps.round.outputs.round }}
+    steps:
+      - name: Определить раунд
+        id: round
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          value=$(gh api "repos/$GITHUB_REPOSITORY/actions/variables/ROUND" --jq .value 2>/dev/null || true)
+          echo "переменная ROUND: ${value:-не читается}"
+          case "$value" in
+            3) echo "round=3" >> "$GITHUB_OUTPUT" ;;
+            *) echo "round=2" >> "$GITHUB_OUTPUT" ;;
+          esac
+
   implementation:
     name: Реализация (раунд 3)
     # Проверка адресована студентам и запускается, только когда раунд 3 объявлен
@@ -89,7 +113,8 @@ jobs:
     # что у документа проектирования: только pull request из форков.
     # Workflow читается из merge-коммита pull request, поэтому скрипты проверки
     # запускаются из ветки master, а не из pull request студента.
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true && vars.ROUND == '3'
+    needs: round
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true && needs.round.outputs.round == '3'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
