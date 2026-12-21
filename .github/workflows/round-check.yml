@@ -413,7 +413,7 @@ jobs:
             head -c 16000 "qa/$DESIGN_DOC"
             echo
             echo "## Контракт студента (OpenAPI)"
-            head -c 16000 "qa/$DESIGN_SPEC"
+            head -c 30000 "qa/$DESIGN_SPEC"
             if [ "$ROUND" = 3 ]; then
               echo
               echo "## Изменённые файлы приложения и тестов"
@@ -422,8 +422,13 @@ jobs:
                 echo
                 echo "### $path"
                 echo
-                limit=12000
-                if [ "$path" = "app/repository.py" ]; then limit=30000; fi
+                # Файлы даются почти целиком: обрезанный конец модель помечает
+                # непроверенным, а дефект может оказаться именно там.
+                limit=16000
+                case "$path" in
+                  app/repository.py) limit=40000 ;;
+                  tests/*) limit=30000 ;;
+                esac
                 head -c "$limit" "qa/code/$path"
                 echo
               done < qa/code_files.txt
