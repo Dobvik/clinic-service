@@ -84,23 +84,29 @@ jobs:
 
   round:
     name: Раунд
-    # Раунд задаёт переменная репозитория ROUND. В pull request из форка контекст
-    # vars платформа не передаёт, поэтому значение читается через API с токеном
-    # задания. Выполняется только для pull request из форков — как проверки ниже.
+    # Раунд объявляется файлом .github/round на ветке-основе: переменные репозитория
+    # в pull request из форка недоступны — ни контекстом vars, ни через API (403).
+    # Файл читается из ветки-основы, а не из pull request: автор pull request не
+    # влияет на объявленный раунд.
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true
     runs-on: ubuntu-latest
     timeout-minutes: 3
     outputs:
       round: ${{ steps.round.outputs.round }}
     steps:
+      - name: Получить ветку-основу
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 1
+
       - name: Определить раунд
         id: round
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          value=$(gh api "repos/$GITHUB_REPOSITORY/actions/variables/ROUND" --jq .value 2>/dev/null || true)
-          echo "переменная ROUND: ${value:-не читается}"
+          value=""
+          [ -f .github/round ] && value=$(tr -d '[:space:]' < .github/round)
+          echo "раунд из .github/round: ${value:-файла нет}"
           case "$value" in
             3) echo "round=3" >> "$GITHUB_OUTPUT" ;;
             *) echo "round=2" >> "$GITHUB_OUTPUT" ;;
@@ -109,8 +115,8 @@ jobs:
   implementation:
     name: Реализация (раунд 3)
     # Проверка адресована студентам и запускается, только когда раунд 3 объявлен
-    # переменной репозитория ROUND=3 (в раунде 2 реализации ещё нет). Условие то же,
-    # что у документа проектирования: только pull request из форков.
+    # файлом .github/round на ветке-основе (в раунде 2 реализации ещё нет). Условие
+    # то же, что у документа проектирования: только pull request из форков.
     # Workflow читается из merge-коммита pull request, поэтому скрипты проверки
     # запускаются из ветки master, а не из pull request студента.
     needs: round

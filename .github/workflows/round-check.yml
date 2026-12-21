@@ -19,7 +19,9 @@ on:
         type: string
         default: ""
 
-# Раунд задаёт переменная репозитория ROUND: 2 — документ и контракт, 3 — реализация.
+# Раунд объявляется файлом .github/round на master: 2 — документ и контракт, 3 —
+# реализация. Переменные репозитория не видны в pull request из форка, файл —
+# общий источник для CI и бота.
 # В раунде 3 проверка реализации без модели работает в ci.yml (там выполняется код
 # студента) и оставляет артефакт с фактами; бот его только читает.
 
@@ -36,7 +38,6 @@ concurrency:
 
 env:
   GH_REPO: ${{ github.repository }}
-  ROUND: ${{ vars.ROUND }}
   DESIGN_DIR: docs/design
   DESIGN_DOC: docs/design/departments.md
   DESIGN_SPEC: docs/design/departments.openapi.yaml
@@ -82,12 +83,17 @@ jobs:
           role=""
           found='{"pull_requests":[]}'
           sha=""
-          # Раунд: 3 — реализация, иначе — документ и контракт.
+          # Раунд: 3 — реализация, иначе — документ и контракт. Значение — в файле
+          # .github/round на master (общий источник для CI и бота).
           round=2
-          if [ "$ROUND" = 3 ]; then
+          declared=""
+          if blob=$(gh api "repos/$GH_REPO/contents/.github/round" --jq .content 2>/dev/null); then
+            declared=$(printf '%s' "$blob" | base64 -d 2>/dev/null | tr -d '[:space:]' || true)
+          fi
+          if [ "$declared" = 3 ]; then
             round=3
-          elif [ -n "$ROUND" ]; then
-            echo "переменная ROUND="$ROUND" не распознана — работаем как в раунде 2" >&2
+          elif [ -n "$declared" ] && [ "$declared" != 2 ]; then
+            echo "файл .github/round содержит «$declared» — работаем как в раунде 2" >&2
           fi
 
           bot_body() {
